@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-A real-time network latency monitoring agent built with **Go** and **gopacket/libpcap**. It captures live TCP packets on a network interface, measures round-trip time (RTT) for outgoing connections, and streams structured events to **Amazon MSK (Managed Kafka)**.
+A real-time network latency monitoring agent built with **Rust** and **libpcap**. It captures live TCP packets on a network interface, measures round-trip time (RTT) for outgoing connections, and streams structured events to **Amazon MSK (Managed Kafka)**.
 
 **Primary goals:** Build production-quality observability tooling; strong AWS interview material.
 
@@ -17,15 +17,15 @@ A real-time network latency monitoring agent built with **Go** and **gopacket/li
 └─────────────────────┬────────────────────┘
                       │  raw packets
 ┌─────────────────────▼────────────────────┐
-│         Go Agent (monitor-go)            │
+│        Rust Agent (monitor-rs)           │
 │  - Parses Ethernet → IPv4 → TCP          │
 │  - Tracks outgoing SYN + DATA packets    │
 │  - Computes RTT when remote sends ACK    │
-│  - Sends events via Go channel           │
+│  - Sends events via mpsc channel         │
 └─────────────────────┬────────────────────┘
                       │  channel
 ┌─────────────────────▼────────────────────┐
-│         MSK Producer (sarama)            │
+│        MSK Producer (rdkafka)            │
 │  - Serializes events to JSON             │
 │  - Produces to two Kafka topics          │
 │  - IAM auth via SASL/OAUTHBEARER + TLS   │
@@ -50,13 +50,15 @@ A real-time network latency monitoring agent built with **Go** and **gopacket/li
 real-time-monitoring-agent/
 ├── CLAUDE.md                    # This file
 │
-├── monitor-go/                  # Go agent binary
-│   ├── go.mod
-│   ├── go.sum
-│   ├── main.go                  # CLI args, signal handling, main drain loop
-│   ├── capture.go               # pcap capture loop + RTT state machine
-│   ├── msk.go                   # MSK producer (sarama + aws-msk-iam-sasl-signer-go)
-│   └── events.go                # NetworkEvent, RetransmitEvent types
+├── monitor-rs/                  # Rust agent binary
+│   ├── Cargo.toml
+│   ├── Cargo.lock
+│   └── src/
+│       ├── main.rs              # CLI args, signal handling, main drain loop
+│       ├── capture.rs           # pcap capture loop + header parsing
+│       ├── tracker.rs           # RTT / retransmit state machine (no I/O)
+│       ├── msk.rs               # MSK producer (rdkafka + IAM token signer)
+│       └── events.rs            # NetworkEvent, RetransmitEvent types
 │
 └── infra/                       # CDK TypeScript — MSK stack only
     ├── cdk.json
@@ -70,19 +72,21 @@ real-time-monitoring-agent/
 
 ## Tech Stack
 
-| Component      | Package                                    | Purpose                              |
-|----------------|--------------------------------------------|--------------------------------------|
-| Packet capture | `gopacket/pcap`                            | Live capture via libpcap             |
-| Packet parsing | `gopacket/layers`                          | Ethernet/IPv4/TCP decoding           |
-| Kafka client   | `github.com/IBM/sarama`                    | Produce to MSK topics                |
-| MSK IAM auth   | `aws-msk-iam-sasl-signer-go/signer`        | SASL/OAUTHBEARER token for MSK IAM   |
-| AWS auth       | `aws-sdk-go-v2/config`                     | Default credential chain (IAM roles) |
-| Serialization  | `encoding/json`                            | Serialize events to JSON             |
-| CLI            | `flag`                                     | Argument parsing                     |
+| Component      | Crate                       | Purpose                              |
+|----------------|-----------------------------|--------------------------------------|
+| Packet capture | `pcap`                      | Live capture via libpcap             |
+| Packet parsing | `etherparse`                | Ethernet/IPv4/TCP decoding           |
+| Kafka client   | `rdkafka`                   | Produce to MSK topics (librdkafka)   |
+| MSK IAM auth   | `aws-msk-iam-sasl-signer`   | SASL/OAUTHBEARER token for MSK IAM   |
+| AWS auth       | `aws-config`                | Default credential chain (IAM roles) |
+| Async runtime  | `tokio`                     | Runs the async AWS token calls only  |
+| Serialization  | `serde` / `serde_json`      | Serialize events to JSON             |
+| CLI            | `clap`                      | Argument parsing                     |
+| Logging        | `log` / `env_logger`        | Logs to stderr, filter via `RUST_LOG`|
 
-**Auth:** MSK IAM auth via SASL/OAUTHBEARER over TLS. `aws-msk-iam-sasl-signer-go` generates a short-lived token from the default credential chain (env vars → `~/.aws/credentials` → EC2 instance profile → ECS task role). No passwords, no hardcoded SASL config. Attach an IAM role with `kafka-cluster:*` on the target cluster and topics.
+**Auth:** MSK IAM auth via SASL/OAUTHBEARER over TLS. `aws-msk-iam-sasl-signer` generates a short-lived token from the default credential chain (env vars → `~/.aws/credentials` → EC2 instance profile → ECS task role). No passwords, no hardcoded SASL config. Attach an IAM role with `kafka-cluster:*` on the target cluster and topics.
 
-MSK bootstrap endpoints use port **9098** (TLS + IAM auth).
+MSK IAM bootstrap endpoints (TLS) use port **9198** for public access and **9098** from inside the VPC.
 
 ---
 
@@ -90,9 +94,9 @@ MSK bootstrap endpoints use port **9098** (TLS + IAM auth).
 
 We only measure RTT for **outgoing** connections (local machine as client):
 
-1. **Local sends SYN** → timestamp recorded in `pendingSYNs`
+1. **Local sends SYN** → timestamp recorded in `pending_syns`
 2. **Remote sends SYN-ACK** → handshake RTT = now − SYN timestamp
-3. **Local sends DATA** → `nextSeq = seq + payloadLen` recorded in `pendingSEQs`
+3. **Local sends DATA** → `next_seq = seq + payload_len` recorded in `pending_seqs`
 4. **Remote sends ACK** → data RTT = now − DATA timestamp
 
 All emitted events have `src = local machine`, `dst = remote`. RTT is always > 0 (zero-RTT events are dropped).
@@ -142,9 +146,12 @@ Retransmissions are detected when the same key arrives before its ACK. Each retr
 ### Prerequisites
 
 ```bash
-brew install libpcap   # macOS
-# or: apt install libpcap-dev  (Linux)
+brew install libpcap cmake   # macOS
+# or: apt install build-essential cmake perl libpcap-dev  (Linux)
 ```
+
+A Rust toolchain (1.94.1+) is required. librdkafka and OpenSSL are compiled from
+source and linked statically, so the first build takes a few minutes.
 
 AWS credentials must be configured (env vars, `~/.aws/credentials`, or instance role).
 
@@ -160,8 +167,9 @@ npx cdk deploy          # deploys RtmMskStack
 ### Build agent
 
 ```bash
-cd monitor-go
-go build -o monitor .
+cd monitor-rs
+cargo build --release
+cargo test
 ```
 
 ### Run agent
@@ -169,7 +177,7 @@ go build -o monitor .
 ```bash
 # Requires root for raw packet capture.
 # Use the BrokersIamPublic output from cdk deploy (port 9198).
-sudo ./monitor \
+sudo ./target/release/monitor \
   --interface en0 \
   --brokers <BrokersIamPublic output> \
   --rtt-topic net-latency \
@@ -191,9 +199,12 @@ sudo ./monitor \
 
 ## Key Implementation Notes
 
-- **`snaplen=96`** — captures headers only. Payload *length* is computed from `ip.Length - ip.IHL*4 - tcp.DataOffset*4`, which is always in the first 96 bytes.
-- **goroutine + channel** — capture runs in a dedicated goroutine (pcap is blocking); the main goroutine drains the channel and produces to Kafka.
-- **struct map keys** — `connKey` and `seqKey` are plain structs; Go uses them as map keys directly with no custom hash needed.
-- **`nextSeq` wrapping** — `tcp.Seq + payloadLen` wraps naturally at uint32 max, matching TCP semantics.
-- **`saturatingSub`** — guards against underflow if pcap timestamps arrive out of order.
-- **MSK IAM auth** — `mskTokenProvider` implements sarama's `AccessTokenProvider` interface; `signer.GenerateAuthToken` fetches a short-lived IAM token on each SASL handshake.
+- **`snaplen=96`** — captures headers only. Payload *length* is computed from IP total length − IP header − TCP header, all of which are in the first 96 bytes. `etherparse`'s "lax" parser is used because the captured payload is truncated.
+- **Threads + channel** — capture runs in a dedicated thread (pcap is blocking); the main thread drains a bounded `mpsc` channel and produces to Kafka.
+- **`Tracker` is pure** — segments in, events out, no I/O. RTT and retransmit logic is unit-tested without a network interface.
+- **`next_seq` wrapping** — `seq.wrapping_add(payload_len)` matches TCP sequence number semantics.
+- **Out-of-order timestamps** — elapsed time saturates at 0, and zero RTTs are dropped.
+- **Pending entry expiry** — a cumulative ACK only matches the last segment it covers, so entries not (re)sent for 180 s are pruned to keep memory bounded.
+- **Shutdown** — SIGINT/SIGTERM calls `pcap_breakloop`, which wakes the capture thread even on an idle interface; queued events are then flushed (up to 10 s). A second signal exits immediately.
+- **Delivery** — sends are asynchronous with `acks=1`; failures are logged from the delivery callback. The `fnv1a_random` partitioner keeps the key → partition mapping of the earlier Go (sarama) agent.
+- **MSK IAM auth** — `MskContext` implements rdkafka's `ClientContext::generate_oauth_token`; librdkafka calls it on connect and before each token expires.

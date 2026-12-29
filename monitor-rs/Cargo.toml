@@ -1,0 +1,33 @@
+[package]
+name = "monitor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+description = "Real-time network latency monitoring agent (libpcap -> Amazon MSK)"
+publish = false
+
+[dependencies]
+# Packet capture and header parsing
+etherparse = "0.21"
+pcap = "2.5"
+
+# Kafka producer. librdkafka and OpenSSL are built from source and linked
+# statically, so libpcap is the only runtime library the agent needs.
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "libz", "ssl-vendored"] }
+
+# MSK IAM auth (the AWS SDK is async, so tokio runs the token calls)
+aws-config = "1"
+aws-msk-iam-sasl-signer = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.4"
+
+[profile.release]
+lto = "thin"
+strip = true

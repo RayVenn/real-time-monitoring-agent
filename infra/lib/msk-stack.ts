@@ -14,7 +14,7 @@ import * as ssm from 'aws-cdk-lib/aws-ssm';
  *   /rtm/msk/cluster-arn       — full MSK cluster ARN
  *
  * Auth model:
- *   Go agent (local machine) → port 9198 (SASL/IAM public endpoint)
+ *   Rust agent (local machine) → port 9198 (SASL/IAM public endpoint)
  *   Managed Flink (in-VPC)   → port 9098 (SASL/IAM private endpoint)
  */
 export class MskStack extends cdk.Stack {
@@ -22,7 +22,7 @@ export class MskStack extends cdk.Stack {
     super(scope, id, props);
 
     // ── VPC ──────────────────────────────────────────────────────────────────
-    // Default VPC — brokers placed in a public subnet so the local Go agent
+    // Default VPC — brokers placed in a public subnet so the local Rust agent
     // can reach the public MSK endpoint without a VPN.
     const vpc = ec2.Vpc.fromLookup(this, 'DefaultVpc', { isDefault: true });
 
@@ -40,12 +40,12 @@ export class MskStack extends cdk.Stack {
       'SASL/IAM private — Flink',
     );
 
-    // Go agent (local) → public SASL/IAM endpoint
+    // Rust agent (local) → public SASL/IAM endpoint
     // Scope to your IP in production; 0.0.0.0/0 is fine for dev/interview.
     mskSg.addIngressRule(
       ec2.Peer.anyIpv4(),
       ec2.Port.tcp(9198),
-      'SASL/IAM public — Go agent',
+      'SASL/IAM public — Rust agent',
     );
 
     // ── MSK cluster ───────────────────────────────────────────────────────────
@@ -105,7 +105,7 @@ export class MskStack extends cdk.Stack {
     new ssm.StringParameter(this, 'SsmBrokersIamPublic', {
       parameterName: '/rtm/msk/brokers-iam-public',
       stringValue: brokersIamPublic,
-      description: 'MSK SASL/IAM public bootstrap (port 9198) — for Go agent',
+      description: 'MSK SASL/IAM public bootstrap (port 9198) — for Rust agent',
     });
 
     new ssm.StringParameter(this, 'SsmClusterArn', {
@@ -117,7 +117,7 @@ export class MskStack extends cdk.Stack {
     // ── Outputs ───────────────────────────────────────────────────────────────
     new cdk.CfnOutput(this, 'BrokersIamPublic', {
       value: brokersIamPublic,
-      description: 'Pass to Go agent: --brokers <this> (port 9198)',
+      description: 'Pass to Rust agent: --brokers <this> (port 9198)',
     });
 
     new cdk.CfnOutput(this, 'BrokersIam', {

@@ -1,5 +1,5 @@
 .DS_Store
-monitor-go/monitor
+monitor-rs/target/
 
 # CDK
 node_modules/
